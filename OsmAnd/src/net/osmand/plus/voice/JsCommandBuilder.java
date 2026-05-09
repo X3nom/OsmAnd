@@ -232,6 +232,46 @@ public class JsCommandBuilder extends CommandBuilder{
 	}
 
 	@Override
+	public CommandBuilder rallyTurn(String direction, int severity, String specialLabel,
+	                                  double dist, StreetName streetName) {
+		if (isJsCommandExists(C_RALLY_TURN)) {
+			return addCommand(C_RALLY_TURN, direction, severity, specialLabel, dist, convertStreetName(streetName));
+		}
+		String fallback = direction + " " + severity;
+		if (specialLabel != null && !"none".equals(specialLabel)) {
+			fallback += " " + specialLabel;
+		}
+		listStruct.add(fallback);
+		return this;
+	}
+
+	@Override
+	public CommandBuilder rallyTurn(String direction, int severity, String specialLabel,
+	                                  double dist, String connector, String direction2,
+	                                  int severity2, String specialLabel2,
+	                                  StreetName streetName) {
+		if (isJsCommandExists(C_RALLY_COMPOUND)) {
+			return addCommand(C_RALLY_COMPOUND, direction, severity, specialLabel, dist,
+					connector, direction2, severity2, specialLabel2, convertStreetName(streetName));
+		}
+		if (isJsCommandExists(C_RALLY_TURN)) {
+			CommandBuilder cb = addCommand(C_RALLY_TURN, direction, severity, specialLabel, dist, convertStreetName(streetName));
+			cb = cb.then();
+			return addCommand(C_RALLY_TURN, direction2, severity2, specialLabel2, -1, convertStreetName(streetName));
+		}
+		String fallback = direction + " " + severity;
+		if (specialLabel != null && !"none".equals(specialLabel)) {
+			fallback += " " + specialLabel;
+		}
+		fallback += " " + connector + " " + direction2 + " " + severity2;
+		if (specialLabel2 != null && !"none".equals(specialLabel2)) {
+			fallback += " " + specialLabel2;
+		}
+		listStruct.add(fallback);
+		return this;
+	}
+
+	@Override
 	protected CommandBuilder addCommand(String name, Object... args) {
 		super.addCommand(name, args);
 		Object obj = jsScope.get(name);

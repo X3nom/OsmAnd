@@ -636,6 +636,10 @@ public class VoiceRouter {
 		return new StreetName(result);
 	}
 
+	public StreetName buildStreetName(RouteSegmentResult currentSegment, RouteDirectionInfo i, boolean includeDest) {
+		return getSpeakableStreetName(currentSegment, i, includeDest);
+	}
+
 	private StreetName getSpeakableExitName(RouteDirectionInfo routeInfo, ExitInfo exitInfo, boolean includeDest) {
 		Map<String, String> result = new HashMap<>();
 		if (exitInfo == null || !router.getSettings().SPEAK_STREET_NAMES.get()) {

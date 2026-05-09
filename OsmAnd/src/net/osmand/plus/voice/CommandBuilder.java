@@ -41,6 +41,8 @@ public abstract class CommandBuilder {
 	protected static final String C_ROUTE_NEW_CALC = "route_new_calc";
 	protected static final String C_LOCATION_LOST = "location_lost";
 	protected static final String C_LOCATION_RECOVERED = "location_recovered";
+	protected static final String C_RALLY_TURN = "rally_turn";
+	protected static final String C_RALLY_COMPOUND = "rally_compound";
 
 	protected final CommandPlayer commandPlayer;
 
@@ -132,6 +134,14 @@ public abstract class CommandBuilder {
 	public abstract CommandBuilder newRouteCalculated(double dist, int time);
 
 	public abstract CommandBuilder routeRecalculated(double dist, int time);
+
+	public abstract CommandBuilder rallyTurn(String direction, int severity, String specialLabel,
+	                                          double dist, StreetName streetName);
+
+	public abstract CommandBuilder rallyTurn(String direction, int severity, String specialLabel,
+	                                          double dist, String connector, String direction2,
+	                                          int severity2, String specialLabel2,
+	                                          StreetName streetName);
 
 	protected CommandBuilder addCommand(String name, Object... args) {
 		addToCommandList(name, args);

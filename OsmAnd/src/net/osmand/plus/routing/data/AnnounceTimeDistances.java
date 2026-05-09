@@ -201,6 +201,10 @@ public class AnnounceTimeDistances {
 		return speed;
 	}
 
+	public float getDefaultSpeed() {
+		return DEFAULT_SPEED;
+	}
+
 	public float getOffRouteDistance() {
 		return OFF_ROUTE_DISTANCE;
 	}

@@ -400,6 +400,10 @@ public abstract class OsmandPlugin {
 	public void updateLocation(Location location) {
 	}
 
+	public boolean suppressDefaultTurnAnnouncements() {
+		return false;
+	}
+
 	protected void addMyPlacesTab(MyPlacesActivity myPlacesActivity, List<TabItem> mTabs, Intent intent) {
 	}
 

@@ -26,8 +26,8 @@ public class RallyCopilotPlugin extends OsmandPlugin {
 
 	public static final String RALLY_COPILOT_ENABLED_ID = "rally_copilot_enabled";
 	public static final String RALLY_COPILOT_COMPOUND_TURNS_ID = "rally_copilot_compound_turns";
-	public static final String RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE_ID = "rally_copilot_compound_threshold_close";
-	public static final String RALLY_COPILOT_COMPOUND_THRESHOLD_FAR_ID = "rally_copilot_compound_threshold_far";
+	public static final String RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE_ID = "rally_copilot_compound_threshold_close_m";
+	public static final String RALLY_COPILOT_COMPOUND_THRESHOLD_FAR_ID = "rally_copilot_compound_threshold_far_m";
 	public static final String RALLY_COPILOT_ELEVATION_WARNINGS_ID = "rally_copilot_elevation_warnings";
 	public static final String RALLY_COPILOT_ANNOUNCE_TIMING_ID = "rally_copilot_announce_timing";
 
@@ -44,10 +44,10 @@ public class RallyCopilotPlugin extends OsmandPlugin {
 	public RallyCopilotPlugin(@NonNull OsmandApplication app) {
 		super(app);
 
-		RALLY_COPILOT_ENABLED = registerBooleanPreference(RALLY_COPILOT_ENABLED_ID, true).makeProfile();
+		RALLY_COPILOT_ENABLED = registerBooleanPreference(RALLY_COPILOT_ENABLED_ID, false).makeProfile();
 		RALLY_COPILOT_COMPOUND_TURNS = registerBooleanPreference(RALLY_COPILOT_COMPOUND_TURNS_ID, true).makeProfile();
-		RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE = registerFloatPreference(RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE_ID, 60f).makeProfile();
-		RALLY_COPILOT_COMPOUND_THRESHOLD_FAR = registerFloatPreference(RALLY_COPILOT_COMPOUND_THRESHOLD_FAR_ID, 150f).makeProfile();
+		RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE = registerFloatPreference(RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE_ID, 15f).makeProfile();
+		RALLY_COPILOT_COMPOUND_THRESHOLD_FAR = registerFloatPreference(RALLY_COPILOT_COMPOUND_THRESHOLD_FAR_ID, 60f).makeProfile();
 		RALLY_COPILOT_ELEVATION_WARNINGS = registerBooleanPreference(RALLY_COPILOT_ELEVATION_WARNINGS_ID, true).makeProfile();
 		RALLY_COPILOT_ANNOUNCE_TIMING = registerStringPreference(RALLY_COPILOT_ANNOUNCE_TIMING_ID, "alongside").makeProfile();
 
@@ -109,6 +109,11 @@ public class RallyCopilotPlugin extends OsmandPlugin {
 		if (location != null && RALLY_COPILOT_ENABLED.get()) {
 			getAnnouncer().updateLocation(location);
 		}
+	}
+
+	@Override
+	public boolean suppressDefaultTurnAnnouncements() {
+		return RALLY_COPILOT_ENABLED.get();
 	}
 
 	@Override

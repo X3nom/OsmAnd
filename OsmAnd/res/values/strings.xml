@@ -17,8 +17,8 @@
 	<string name="rally_copilot_enabled">Rally copilot prompts</string>
 	<string name="rally_copilot_compound_turns">Compound turns</string>
 	<string name="rally_copilot_compound_turns_desc">Announce linked turns together (e.g., \"left 4 into right 2\")</string>
-	<string name="rally_copilot_compound_threshold_close">Close compound threshold (m)</string>
-	<string name="rally_copilot_compound_threshold_far">Far compound threshold (m)</string>
+	<string name="rally_copilot_compound_threshold_close">Close compound threshold (seconds)</string>
+	<string name="rally_copilot_compound_threshold_far">Far compound threshold (seconds)</string>
 	<string name="rally_copilot_elevation_warnings">Elevation warnings</string>
 	<string name="rally_copilot_elevation_warnings_desc">Warn about crests and dips that affect visibility</string>
 	<string name="obd_simulation_device">Simulation device</string>

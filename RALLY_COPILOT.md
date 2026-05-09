@@ -59,10 +59,10 @@ Full compound prompt: `"left 4 over crest into right 2"`
 
 | Setting | Default | Description |
 |---------|---------|-------------|
-| Rally Copilot Enabled | `true` | Master toggle (defaults to on when plugin is enabled) |
+| Rally Copilot Enabled | `false` | Master toggle (must be explicitly enabled) |
 | Compound Turns | `true` | Enable linked turn announcements |
-| Close Compound Threshold | `60m` | Distance below which two turns use "into" |
-| Far Compound Threshold | `150m` | Distance below which two turns use "and" |
+| Compound Close Threshold | `0.5s` | Time below which two turns use "into" |
+| Compound Far Threshold | `2.0s` | Time below which two turns use "and" |
 | Elevation Warnings | `true` | Enable crest/dip warnings |
 
 ### Quick Toggle
@@ -133,68 +133,48 @@ A map HUD QuickAction button allows one-tap toggle of rally prompts — suppress
 
 ---
 
-### TurnSeverityComputer — Algorithm
+### TurnSeverityComputer — Algorithm (v2 — Curvature Profile)
 
 Location: `OsmAnd-java/src/main/java/net/osmand/router/TurnSeverityComputer.java`
 
-#### Bearing Computation
+#### Pre-computation: Curvature Profile
 
-For each turn point (identified by `RouteSegmentResult.getTurnType()`):
+On route calculation, `computeCurvatureProfile()` walks every point in every `RouteSegmentResult`, computing:
+- **Bearing** at each point using `RouteDataObject.directionRoute(point, forward, 5m)`
+- **Bearing delta** (change from previous point) in degrees, normalized to [-180, 180]
+- **Cumulative distance** from route start
+- **Sliding window smoothing** (window size 5): each point's `smoothBearingDelta` is the average of its neighbors' `rawBearingDelta`, reducing route geometry noise
 
-1. **Approach bearing** — computed from the *previous* segment using `RouteSegmentResult.getBearingEnd()` with a configurable window distance (default 80m at high speed, 30m at walking speed)
-2. **Exit bearing** — computed from the *current* segment using `RouteSegmentResult.getBearingBegin()` with a shorter window (default 40m at high speed)
-3. **Net bearing change** — `MapUtils.alignAngleDifference(exitBearing - approachBearing)`:
-   - Positive = left turn
-   - Negative = right turn
+This produces a `List<CurvaturePoint>` with bearing, raw delta, and smooth delta at each route geometry point, stored for runtime use.
 
-#### Sliding Window
+#### Pre-computation: Turn Detection
 
-The `computeCumulativeBearingChange()` method walks backwards from the turn point along the previous segment's point geometry, computing `RouteDataObject.directionRoute()` at each point and accumulating individual bearing deltas. This captures the true road curvature better than a single bearing difference — a chicane (S-curve) might have near-zero net bearing change but high cumulative change.
+On route calculation, `detectTurns(profile)` runs **once** with a reference speed of ~50 km/h (13.9 m/s). This produces a stable turn list that doesn't shift as speed changes:
+1. Computes severity thresholds with `speedFactor = min(1.0, 8.0 / max(13.9, 1.4)) ≈ 0.58`
+2. Walks the **smoothed** curvature profile looking for contiguous stretches where `|smoothBearingDelta|` exceeds the minimum threshold
+3. Turn ends when smooth bearing delta drops below 50% of minimum threshold, reverses direction (with delta > 30% of minimum), or the turn exceeds `max(80m, 13.9 × 6 ≈ 83m)`
+4. For each turn, stores `distanceFromStart` (turn start) and `apexDistanceFromStart` (point of maximum cumulative bearing change) — the apex is used for announcement timing
+5. Severity thresholds: `{15, 35, 65, 100, 140, 180}`° with reference speed factor ≈ 0.58
 
-The effective severity uses `max(|netBearingChange|, |cumulativeBearingChange|)` to capture both net turn severity and road curvature.
+#### Speed-Adaptive Severity Thresholds
 
-#### Speed-Adaptive Window
-
-`setSpeedProfile(float defaultSpeedMps)` adjusts window distances based on the application mode's default speed:
-
-| Default Speed | Approach Window | Exit Window |
-|---------------|----------------|-------------|
-| >20 m/s (72 km/h) | 100m | 50m |
-| 10–20 m/s | 80m | 40m |
-| 3–10 m/s | 50m | 25m |
-| <3 m/s | 30m | 15m |
-
-#### Elevation Hazard Detection
-
-`detectElevationHazard()` uses `RouteSegmentResult.getHeightValues()` which returns `[dist0, height0, dist1, height1, ...]`:
-
-- **Crest**: Walks backwards from the turn point. If elevation rises then drops by >5m within ~150m, flag as crest.
-- **Dip**: If entering elevation is significantly lower than approach elevation (>10m drop) and exiting elevation recovers, flag as dip.
-
-#### Severity Classification
+The reference speed produces stable turn detections. At runtime, the same thresholds apply since the turn list is fixed:
 
 ```java
-static final float[] SEVERITY_THRESHOLDS = {5, 15, 30, 60, 90, 120};
-// Index 0: <5° → severity 1 (straight-ish, skipped by MIN_SEVERITY_ANGLE filter)
-// Index 1: 5-15° → severity 1
-// Index 2: 15-30° → severity 2
-// Index 3: 30-60° → severity 3
-// Index 4: 60-90° → severity 4
-// Index 5: 90-120° → severity 5
-// >120° → severity 6
+float speedFactor = min(1.0, 8.0 / max(speed, 1.4));
+// Reference speed (13.9 m/s ≈ 50 km/h): speedFactor ≈ 0.58
+// → effective thresholds: {8.7, 20, 38, 58, 81, 104}°
 ```
 
-Turns with net bearing change <5° are skipped entirely (effectively straight).
+Minimum bearing delta for turn detection: `max(10°, severityThreshold(1, speed))`. Maximum turn length: `max(80m, speed × 6)`.
 
 #### Compound Turn Detection
 
-`buildCompoundTurns()` iterates through consecutive severity entries:
+`buildCompoundTurns(severities)` uses **distance-based** thresholds (not speed-dependent time):
+- **"into"** connector: apex-to-apex distance < `compoundDistClose` (default 15m)
+- **"and"** connector: apex-to-apex distance < `compoundDistFar` (default 60m)
 
-- If the next turn is within `compoundThresholdClose` (default 60m), use **"into"** connector
-- If within `compoundThresholdFar` (default 150m), use **"and"** connector
-- Otherwise, announce independently
-
-The distance between turns is computed by summing `RouteSegmentResult.getDistance()` across intermediate segments.
+These are now fixed distances, not time-normalized. "Into" is for tightly linked chicanes/S-curves, "and" is for sequential turns.
 
 ---
 
@@ -202,37 +182,68 @@ The distance between turns is computed by summing `RouteSegmentResult.getDistanc
 
 Location: `OsmAnd/src/net/osmand/plus/plugins/rallycopilot/RallyCopilotAnnouncer.java`
 
+The announcer is **fully independent** from OsmAnd's turn-by-turn directions. It uses the curvature profile to detect turns from route geometry, not from `RouteDirectionInfo` intersections.
+
 #### Route Calculation Hook
 
 `onRouteCalculated(boolean newRoute)`:
-- Clears previous severity profile
+- Clears previous state (curvature profile, severity profile, compound turns, route length, last announced apex distance)
 - Gets `RouteCalculationResult.getOriginalRoute()` (the list of `RouteSegmentResult`)
-- Runs `TurnSeverityComputer.computeSeverityProfile()` to generate all severities
-- Optionally runs `buildCompoundTurns()` if compound turns preference is enabled
+- Runs `TurnSeverityComputer.computeCurvatureProfile()` with sliding window smoothing
+- Runs `TurnSeverityComputer.detectTurns()` **once** with reference speed (13.9 m/s ≈ 50 km/h) for stable results
+- Runs `TurnSeverityComputer.buildCompoundTurns()` if compound turns enabled
+- Logs all detected turns with severity, apex distance, and net bearing change
+- Caches total route distance from the profile
 
 #### Location Update Hook
 
 `updateLocation(Location location)`:
-- Checks preconditions: route is calculated, following mode, player exists
-- Lazy-initializes severity profile if needed
-- Gets `NextDirectionInfo` from `RoutingHelper.getNextRouteDirectionInfo()`
-- Matches the next turn direction against the pre-computed severity profile
-- Uses `AnnounceTimeDistances.isTurnStateActive(speed, dist, STATE_TURN_NOW)` for timing (same threshold as standard announcements)
-- Only announces when the turn is imminent (STATE_TURN_NOW) to play alongside the standard "turn now" prompt
-- Tracks `lastRoutePointOffset` (via `RouteDirectionInfo.routePointOffset`) to prevent re-announcing the same turn
+- Checks preconditions: route is calculated, following mode, player exists, turn list available
+- Computes distance from route start using `RouteCalculationResult.getDistanceFromStart()` scaled to curvature profile coordinates
+- Walks the severity profile to find the **next turn ahead** within the **lookahead window** (max 50m or 8s×speed)
+- Skips turns whose apex has already been passed (>20m behind) or already announced (tracked by `lastAnnouncedApexDist`)
+- Announces when `distToApex <= max(12m, currentSpeed × 1.5s)` — rally-specific timing with ~1.5 seconds of lead at speed, minimum 12m tolerance for positioning error
+- For compound turns, advances `lastAnnouncedApexDist` to the secondary turn's apex to skip it
 
-#### Turn Matching
+#### Lookahead Window
 
-`findMatchingSeverity()` matches each `RouteDirectionInfo` in the directions list to its corresponding `TurnSeverity` by TurnType value and direction, using a greedy algorithm at route calculation time. The mapping is stored in a `Map<Integer, TurnSeverity>` keyed by `routePointOffset` (a stable index into the route's location list) so that runtime lookups via `NextDirectionInfo` are O(1). This ensures each turn is uniquely identified even when multiple turns share the same TurnType.
+The announcer only searches for turns within `max(50m, currentSpeed × 8s)` ahead. At 50 km/h this is ~110m, at 100 km/h it's ~220m. This prevents announcing turns far in the future and keeps the system responsive.
+
+#### Distance Computation
+
+The announcer uses `RouteCalculationResult.getDistanceFromStart()` (meters traveled from route start) and scales it to the curvature profile's coordinate system:
+```
+profileDistFromStart = (routeDistFromStart / routeTotalLength) × profileTotalLength
+```
+This converts the route's distance metric to the profile's distance metric, which is based on `MapUtils.squareRootDist31()` (slightly different from route location distances).
 
 #### Voice Output
 
 `announceRallyTurn()`:
 - Gets a `CommandBuilder` from `CommandPlayer.newCommandBuilder()`
-- Gets `StreetName` from `VoiceRouter.buildStreetName()` (new public accessor)
+- Uses an empty `StreetName` (rally notation doesn't include street names)
 - For compound turns, calls `builder.rallyTurn(direction, severity, specialLabel, dist, connector, direction2, severity2, specialLabel2, streetName)`
 - For single turns, calls `builder.rallyTurn(direction, severity, specialLabel, dist, streetName)`
 - Calls `builder.play()` to dispatch to the TTS/media player
+
+#### Default Voice Suppression
+
+When rally copilot is enabled, default turn-by-turn announcements are suppressed:
+- `RallyCopilotPlugin.suppressDefaultTurnAnnouncements()` returns `RALLY_COPILOT_ENABLED`
+- `PluginsHelper.shouldSuppressDefaultTurnAnnouncements()` checks all enabled plugins
+- `VoiceRouter.updateStatus()` wraps all turn-specific prompts (TURN_NOW, TURN_IN, PREPARE, LONG_PREPARE) with `!suppressTurns` guards
+- State machine transitions (`nextStatusAfter`) still advance, so the voice router state doesn't get stuck
+- Non-turn announcements (arrival, off-route, speed, continue) are preserved
+
+#### Rally-Specific Announcement Timing
+
+Rally copilot uses its own timing instead of OsmAnd's standard `AnnounceTimeDistances`:
+- **Lead distance**: `max(12m, currentSpeed × 1.5s)`
+- At 30 km/h (8.3 m/s): announces at 12m (1.4s before) — minimum tolerance dominates
+- At 100 km/h (27.8 m/s): announces at 42m (1.5s before)
+- At walking speed (1.4 m/s): announces at 12m (8.6s before) — rally notes need GPS tolerance at very low speed
+
+This is significantly shorter than OsmAnd's standard timing (~5s lead at highway speed) and more appropriate for rally-style callouts.
 
 ---
 
@@ -300,14 +311,15 @@ Extends `OsmandPlugin` with:
 - **Preferences** (all profile-dependent via `.makeProfile()`):
   - `RALLY_COPILOT_ENABLED` — BooleanPreference, default false
   - `RALLY_COPILOT_COMPOUND_TURNS` — BooleanPreference, default true
-  - `RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE` — FloatPreference, default 60m
-  - `RALLY_COPILOT_COMPOUND_THRESHOLD_FAR` — FloatPreference, default 150m
+  - `RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE` — FloatPreference, default 15m (distance between apexes for "into")
+  - `RALLY_COPILOT_COMPOUND_THRESHOLD_FAR` — FloatPreference, default 60m (distance between apexes for "and")
   - `RALLY_COPILOT_ELEVATION_WARNINGS` — BooleanPreference, default true
   - `RALLY_COPILOT_ANNOUNCE_TIMING` — StringPreference, default "alongside"
 
 - **Lifecycle hooks**:
   - `updateLocation(Location)` → delegates to `RallyCopilotAnnouncer.updateLocation()`
   - `newRouteIsCalculated(boolean)` → delegates to `RallyCopilotAnnouncer.onRouteCalculated()`
+  - `suppressDefaultTurnAnnouncements()` → returns `RALLY_COPILOT_ENABLED` (suppresses VoiceRouter turn prompts when rally copilot is active)
 
 - **QuickAction**: `ToggleRallyCopilotAction` with `TYPE` category `NAVIGATION`
   - `execute()` toggles `RALLY_COPILOT_ENABLED` preference
@@ -334,17 +346,15 @@ RallyCopilotPlugin.newRouteIsCalculated()
 RallyCopilotAnnouncer.onRouteCalculated()
     │
     ▼
-TurnSeverityComputer.computeSeverityProfile(routeSegments)
-    │  └── For each turn point:
-    │      ├── computeApproachBearing(prevSegment, turnIndex)
-    │      ├── computeExitBearing(currentSegment, turnIndex)
-    │      ├── computeCumulativeBearingChange(prevSegment, turnIndex)
-    │      ├── classifySeverity(max(|net|, |cumulative|))
-    │      ├── classifySpecial(netBearingChange)
-    │      └── detectElevationHazard(segments, turnIndex)
+TurnSeverityComputer.computeCurvatureProfile(routeSegments)
+    │  └── For each route geometry point:
+    │      ├── Bearing from RouteDataObject.directionRoute()
+    │      ├── Bearing delta (change from previous point)
+    │      ├── Cumulative distance from route start
+    │      └── Sliding window smoothing (window=5)
     │
     ▼
-[Severity profile cached]
+[Curvature profile cached]
 
 Location update
     │
@@ -355,8 +365,11 @@ RallyCopilotPlugin.updateLocation(location)
 RallyCopilotAnnouncer.updateLocation(location)
     │
     ├── Check: route calculated? following? player exists? enabled?
-    ├── Get NextDirectionInfo from RoutingHelper
-    ├── Match to severity profile entry
+    ├── Run detectTurns(curvatureProfile, currentSpeed) → severity list
+    ├── Optionally buildCompoundTurns(severities, currentSpeed)
+    ├── Compute distanceFromStart (scaled from route to profile coords)
+    ├── Find next turn ahead in severity profile
+    ├── Skip if already announced (lastAnnouncedIndex)
     ├── Check AnnounceTimeDistances.STATE_TURN_NOW timing
     │
     ▼ (when imminent)
@@ -376,15 +389,50 @@ RallyCopilotAnnouncer.updateLocation(location)
 
 ### Known Issues (Current State)
 
-- **First turn at very low speed may not announce**: When approaching the first turn at walking speed (e.g., starting navigation while stopped), the `STATE_TURN_NOW` threshold may be too small. The standard VoiceRouter has similar behavior. May need a dedicated "first turn" announcement or lower threshold.
-- **Turn matching relies on greedy type-matching**: The `buildDirectionMapping()` algorithm greedily matches directions to severities by TurnType value and direction. If two turns have the same type and are close together, the first match wins. This works in practice but could be improved with offset-based matching.
-- **`computeCumulativeBearingChange` could be refined**: The sliding window currently only walks the previous segment backwards. For very long approach roads, a multi-segment approach would be more accurate.
+- **First turn at very low speed may not announce**: When approaching the first turn at walking speed, the `STATE_TURN_NOW` threshold may be too small. The standard VoiceRouter has similar behavior. May need a dedicated "first turn" announcement or lower threshold.
+- **Distance computation approximation**: `computeDistanceFromStart()` scales route distance to curvature profile distance using a ratio. Minor discrepancies between route location distances and segment distances could cause the announcer to announce turns slightly early or late.
+- **Severity scale may need calibration**: The thresholds `{15, 35, 65, 100, 140, 180}` at reference speed are best guesses. "Road shifts" (slight lateral offsets where the road realigns) may register as severity 3-4 left-right pairs instead of being ignored. May need a minimum curve length or more aggressive smoothing for very short bearing changes.
+- **Compound turn "into" still relatively rare**: Even at 15m threshold, most S-curves have more than 15m between apexes. This may be fine — in rally, "into" should be reserved for truly tight chicanes.
 
 ---
 
 ### TODOs
 
--
+#### DONE - Revert the default state of rally copilot to off (false)
+Completed: `RALLY_COPILOT_ENABLED` now defaults to `false`.
+
+#### DONE - Fix no name showing when adding it as action to a button.
+Completed: Added `nameActionRes` to `ToggleRallyCopilotAction`.
+
+#### DONE - Fix the announcements timing and computation.
+Completed: Rewrote from static route-calculation-time approach to runtime curvature-profile approach. The curvature profile is pre-computed from route geometry, then turns are detected at runtime with speed-adaptive thresholds. This fixes de-sync issues and enables non-intersection curve detection.
+
+#### DONE - ADD Opens / Tightens announcements after the severity.
+Completed: Implemented in `TurnSeverityComputer` using bearing rate comparison at entry vs exit (ratio > 1.3 = tightens, < 0.7 = opens).
+
+#### DONE - Rally voice supersedes default turn announcements
+Completed: When rally copilot is enabled, default turn-by-turn announcements (turn now, turn in, turn after, prepare turn) are suppressed via `PluginsHelper.shouldSuppressDefaultTurnAnnouncements()` → `RallyCopilotPlugin.suppressDefaultTurnAnnouncements()`. Other announcements (arrival, off-route, speed, continue) are preserved. The VoiceRouter state machine still advances normally.
+
+#### DONE - Make announcer independent of OsmAnd turn directions
+Completed: The announcer no longer uses `NextDirectionInfo` or `RouteDirectionInfo` matching. Instead, it walks the curvature profile from the user's current position to find the next detected turn. This means curves that aren't intersections are properly detected and announced.
+
+#### DONE - Add smoothing and max turn length to fix severity always being 5-6
+Completed: Added sliding window smoothing (window=5) on the curvature profile to reduce noise, and maximum turn length (80m min, 6× speed scaling) to prevent long gentle curves from merging into one huge turn.
+
+#### DONE - Fix timing, stability, and compound turn issues
+Completed: Multiple fixes:
+- **Severity profile computed once at route calc time** with reference speed (13.9 m/s ≈ 50 km/h), not recomputed every location update. This makes `lastAnnouncedApexDist` meaningful across updates.
+- **Apex-based timing**: Uses `apexDistanceFromStart` (point of maximum bearing change) for announcement timing instead of turn start distance. The driver hears "left 4" at the apex of the turn, not at the start.
+- **Lookahead cap**: Only searches for turns within max(50m, speed×8s) ahead. Prevents announcing turns 1km+ away.
+- **Distance-based deduplication**: Uses `lastAnnouncedApexDist` (float distance) instead of `lastAnnouncedIndex` (unstable list index).
+- **Compound thresholds changed to distance-based**: "into" = <15m, "and" = <60m between apexes. Previous time-based thresholds were too tight (0.5s at 8m/s = 4m).
+- **Compound thresholds use apex distances**: `next.apexDistanceFromStart - primary.apexDistanceFromStart` instead of arbitrary profile point distances.
+
+#### TODO - Create dedicated settings fragment (`RallyCopilotSettingsFragment`)
+- Allow configuration of severity thresholds, compound turn timing, opens/tightens sensitivity, etc.
+
+#### TODO - Add early/preparation announcements
+- Currently only announces at STATE_TURN_NOW. Add STATE_TURN_IN and STATE_PREPARE_TURN timing for early warnings before severe turns (pace notes mode).
 
 ---
 

@@ -843,6 +843,15 @@ public class PluginsHelper {
 		}
 	}
 
+	public static boolean shouldSuppressDefaultTurnAnnouncements() {
+		for (OsmandPlugin p : getEnabledPlugins()) {
+			if (p.suppressDefaultTurnAnnouncements()) {
+				return true;
+			}
+		}
+		return false;
+	}
+
 	public static boolean isDevelopment() {
 		return getEnabledPlugin(OsmandDevelopmentPlugin.class) != null;
 	}

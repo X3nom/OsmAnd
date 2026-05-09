@@ -6,41 +6,40 @@ import androidx.annotation.Nullable;
 import net.osmand.Location;
 import net.osmand.PlatformUtil;
 import net.osmand.plus.OsmandApplication;
-import net.osmand.plus.routing.NextDirectionInfo;
 import net.osmand.plus.routing.RouteCalculationResult;
-import net.osmand.plus.routing.RouteDirectionInfo;
 import net.osmand.plus.routing.RoutingHelper;
-import net.osmand.plus.routing.data.AnnounceTimeDistances;
 import net.osmand.plus.routing.data.StreetName;
-import net.osmand.plus.settings.backend.ApplicationMode;
 import net.osmand.plus.routing.VoiceRouter;
 import net.osmand.plus.voice.CommandBuilder;
 import net.osmand.plus.voice.CommandPlayer;
 import net.osmand.router.RouteSegmentResult;
 import net.osmand.router.TurnSeverityComputer;
 import net.osmand.router.TurnSeverityComputer.CompoundTurn;
+import net.osmand.router.TurnSeverityComputer.CurvaturePoint;
 import net.osmand.router.TurnSeverityComputer.TurnSeverity;
-import net.osmand.router.TurnType;
 
 import org.apache.commons.logging.Log;
 
-import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 public class RallyCopilotAnnouncer {
 
 	private static final Log LOG = PlatformUtil.getLog(RallyCopilotAnnouncer.class);
+	private static final int POSITIONING_TOLERANCE = 12;
+	private static final float ANNOUNCE_LEAD_TIME = 1.5f;
+	private static final float LOOKAHEAD_TIME = 8.0f;
+	private static final float MIN_LOOKAHEAD_DIST = 50f;
 
 	private final OsmandApplication app;
 	private final RallyCopilotPlugin plugin;
 
+	private List<CurvaturePoint> curvatureProfile;
 	private List<TurnSeverity> severityProfile;
 	private List<CompoundTurn> compoundTurns;
 	private List<RouteSegmentResult> cachedSegments;
-	private Map<Integer, TurnSeverity> directionIndexToSeverity;
-	private int lastRoutePointOffset = -1;
+	private float totalRouteDistance;
+	private float cachedRouteLen = -1;
+	private float lastAnnouncedApexDist = -1;
 
 	public RallyCopilotAnnouncer(@NonNull OsmandApplication app, @NonNull RallyCopilotPlugin plugin) {
 		this.app = app;
@@ -48,11 +47,13 @@ public class RallyCopilotAnnouncer {
 	}
 
 	public void onRouteCalculated(boolean newRoute) {
+		curvatureProfile = null;
 		severityProfile = null;
 		compoundTurns = null;
 		cachedSegments = null;
-		directionIndexToSeverity = null;
-		lastRoutePointOffset = -1;
+		totalRouteDistance = 0;
+		cachedRouteLen = -1;
+		lastAnnouncedApexDist = -1;
 		RoutingHelper router = app.getRoutingHelper();
 		if (!router.isRouteCalculated()) {
 			LOG.info("RallyCopilot: onRouteCalculated but route not calculated");
@@ -66,59 +67,30 @@ public class RallyCopilotAnnouncer {
 		}
 		cachedSegments = segments;
 		TurnSeverityComputer computer = createComputer();
-		severityProfile = computer.computeSeverityProfile(segments);
-		LOG.info("RallyCopilot: computed severity profile with " + severityProfile.size() + " turns");
-		if (plugin.RALLY_COPILOT_COMPOUND_TURNS.get()) {
-			compoundTurns = computer.buildCompoundTurns(severityProfile, segments);
-			LOG.info("RallyCopilot: computed " + compoundTurns.size() + " compound turns");
+		curvatureProfile = computer.computeCurvatureProfile(segments);
+		if (!curvatureProfile.isEmpty()) {
+			totalRouteDistance = curvatureProfile.get(curvatureProfile.size() - 1).distanceFromStart;
 		}
-		buildDirectionMapping(route);
+
+		severityProfile = computer.detectTurns(curvatureProfile);
+		if (!severityProfile.isEmpty() && plugin.RALLY_COPILOT_COMPOUND_TURNS.get()) {
+			compoundTurns = computer.buildCompoundTurns(severityProfile);
+		} else {
+			compoundTurns = null;
+		}
+
+		LOG.info("RallyCopilot: computed profile with " + curvatureProfile.size()
+				+ " points, " + severityProfile.size() + " turns detected, total distance="
+				+ String.format("%.0f", totalRouteDistance));
+		for (TurnSeverity ts : severityProfile) {
+			LOG.info("  " + ts.toRallyString() + " @ " + String.format("%.0f", ts.apexDistanceFromStart)
+					+ "m (start " + String.format("%.0f", ts.distanceFromStart) + "m)"
+					+ " bearing=" + String.format("%.1f", ts.netBearingChange));
+		}
 	}
 
-	private void buildDirectionMapping(RouteCalculationResult route) {
-		directionIndexToSeverity = new HashMap<>();
-		List<RouteDirectionInfo> directions = route.getRouteDirections(app);
-		if (directions == null || severityProfile == null) {
-			return;
-		}
-		List<TurnSeverity> remaining = new ArrayList<>(severityProfile);
-		for (RouteDirectionInfo dirInfo : directions) {
-			if (dirInfo.getTurnType() == null || dirInfo.getTurnType().goAhead() || dirInfo.getTurnType().isRoundAbout()) {
-				continue;
-			}
-			int bestIdx = -1;
-			int bestScore = 0;
-			for (int i = 0; i < remaining.size(); i++) {
-				TurnSeverity ts = remaining.get(i);
-				if (ts.routeSegmentIndex < 0 || ts.routeSegmentIndex >= cachedSegments.size()) {
-					continue;
-				}
-				RouteSegmentResult seg = cachedSegments.get(ts.routeSegmentIndex);
-				if (seg.getTurnType() == null) {
-					continue;
-				}
-				int score = 0;
-				if (seg.getTurnType().getValue() == dirInfo.getTurnType().getValue()) {
-					score += 2;
-				}
-				boolean sameDirection = (ts.direction == TurnSeverityComputer.Direction.LEFT
-						&& TurnType.isLeftTurn(dirInfo.getTurnType().getValue()))
-						|| (ts.direction == TurnSeverityComputer.Direction.RIGHT
-						&& TurnType.isRightTurn(dirInfo.getTurnType().getValue()));
-				if (sameDirection) {
-					score += 1;
-				}
-				if (score > bestScore) {
-					bestScore = score;
-					bestIdx = i;
-				}
-			}
-			if (bestIdx >= 0 && bestScore >= 2) {
-				directionIndexToSeverity.put(dirInfo.routePointOffset, remaining.get(bestIdx));
-				remaining.remove(bestIdx);
-			}
-		}
-		LOG.info("RallyCopilot: mapped " + directionIndexToSeverity.size() + " directions to severities");
+	public void onRouteRecalculated() {
+		onRouteCalculated(true);
 	}
 
 	public void updateLocation(@NonNull Location location) {
@@ -131,57 +103,113 @@ public class RallyCopilotAnnouncer {
 		if (player == null) {
 			return;
 		}
-		if (severityProfile == null || severityProfile.isEmpty()) {
+		if (curvatureProfile == null || curvatureProfile.isEmpty() || severityProfile == null || severityProfile.isEmpty()) {
 			onRouteCalculated(true);
-			if (severityProfile == null || severityProfile.isEmpty()) {
+			if (curvatureProfile == null || curvatureProfile.isEmpty() || severityProfile == null || severityProfile.isEmpty()) {
 				return;
 			}
 		}
-		ApplicationMode appMode = app.getSettings().getApplicationMode();
-		AnnounceTimeDistances atd = new AnnounceTimeDistances(appMode, app);
-		float speed = location.hasSpeed() ? location.getSpeed() : atd.getDefaultSpeed();
 
-		NextDirectionInfo nextInfo = router.getNextRouteDirectionInfo(new NextDirectionInfo(), true);
-		if (nextInfo == null || nextInfo.directionInfo == null) {
+		float currentSpeed = location.hasSpeed() ? location.getSpeed() : app.getSettings().getApplicationMode().getDefaultSpeed();
+		float distanceFromStart = computeDistanceFromStart(router);
+		if (distanceFromStart < 0) {
 			return;
 		}
-		RouteDirectionInfo nextDir = nextInfo.directionInfo;
-		int offset = nextDir.routePointOffset;
-		if (offset <= lastRoutePointOffset) {
+
+		float lookaheadDist = Math.max(MIN_LOOKAHEAD_DIST, currentSpeed * LOOKAHEAD_TIME);
+
+		TurnSeverity nextTurn = null;
+		float distToApex = 0;
+		for (int i = 0; i < severityProfile.size(); i++) {
+			TurnSeverity ts = severityProfile.get(i);
+			float distToApexCandidate = ts.apexDistanceFromStart - distanceFromStart;
+			if (distToApexCandidate > lookaheadDist) {
+				break;
+			}
+			if (distToApexCandidate < -20) {
+				continue;
+			}
+			if (ts.direction == TurnSeverityComputer.Direction.STRAIGHT) {
+				continue;
+			}
+			if (ts.apexDistanceFromStart <= lastAnnouncedApexDist) {
+				continue;
+			}
+			nextTurn = ts;
+			distToApex = Math.max(distToApexCandidate, 0);
+			break;
+		}
+
+		if (nextTurn == null) {
 			return;
 		}
-		TurnSeverity severity = directionIndexToSeverity != null
-				? directionIndexToSeverity.get(offset) : null;
-		if (severity == null || severity.direction == TurnSeverityComputer.Direction.STRAIGHT) {
-			return;
-		}
-		float distToTurn = nextInfo.distanceTo;
-		boolean isTurnNow = atd.isTurnStateActive(speed, distToTurn, AnnounceTimeDistances.STATE_TURN_NOW);
-		LOG.info("RallyCopilot: offset=" + offset + " dist=" + distToTurn + " speed=" + speed
-				+ " severity=" + severity.toRallyString()
-				+ " isTurnNow=" + isTurnNow
-				+ " lastOffset=" + lastRoutePointOffset);
-		if (isTurnNow) {
-			announceRallyTurn(player, voiceRouter, severity, nextDir, distToTurn);
-			lastRoutePointOffset = offset;
+
+		float announceLeadDist = Math.max(POSITIONING_TOLERANCE, currentSpeed * ANNOUNCE_LEAD_TIME);
+		boolean shouldAnnounce = distToApex <= announceLeadDist;
+
+		LOG.info("RallyCopilot: nextTurn=" + nextTurn.toRallyString()
+				+ " distToApex=" + String.format("%.0f", distToApex)
+				+ " speed=" + String.format("%.1f", currentSpeed)
+				+ " leadDist=" + String.format("%.0f", announceLeadDist)
+				+ " distFromStart=" + String.format("%.0f", distanceFromStart)
+				+ " shouldAnnounce=" + shouldAnnounce);
+
+		if (shouldAnnounce) {
+			announceRallyTurn(player, nextTurn, distToApex);
+			lastAnnouncedApexDist = nextTurn.apexDistanceFromStart;
+			if (compoundTurns != null) {
+				CompoundTurn compound = findCompoundForIndex(nextTurn.profileIndex);
+				if (compound != null && compound.secondaryTurn != null) {
+					lastAnnouncedApexDist = compound.secondaryTurn.apexDistanceFromStart;
+				}
+			}
 		}
 	}
 
-	private void announceRallyTurn(@NonNull CommandPlayer player, @NonNull VoiceRouter voiceRouter,
-	                                @NonNull TurnSeverity severity, @NonNull RouteDirectionInfo nextDir,
-	                                double dist) {
-		CommandBuilder builder = player.newCommandBuilder();
-		RouteSegmentResult currentSegment = null;
-		if (cachedSegments != null && severity.routeSegmentIndex > 0
-				&& severity.routeSegmentIndex < cachedSegments.size()) {
-			currentSegment = cachedSegments.get(severity.routeSegmentIndex - 1);
+	private float computeDistanceFromStart(@NonNull RoutingHelper router) {
+		RouteCalculationResult route = router.getRoute();
+		if (curvatureProfile == null || curvatureProfile.isEmpty()) {
+			return -1;
 		}
-		StreetName streetName = voiceRouter.buildStreetName(currentSegment, nextDir, true);
+
+		float profileTotal = curvatureProfile.get(curvatureProfile.size() - 1).distanceFromStart;
+		if (profileTotal <= 0) {
+			return -1;
+		}
+
+		List<Location> locations = route.getImmutableAllLocations();
+		if (locations == null || locations.isEmpty()) {
+			return -1;
+		}
+
+		if (cachedRouteLen < 0) {
+			float routeLen = 0;
+			for (int i = 1; i < locations.size(); i++) {
+				routeLen += locations.get(i - 1).distanceTo(locations.get(i));
+			}
+			cachedRouteLen = routeLen;
+		}
+		if (cachedRouteLen <= 0) {
+			return -1;
+		}
+
+		int distFromStartMeters = route.getDistanceFromStart();
+
+		float distFromStart = (distFromStartMeters / cachedRouteLen) * profileTotal;
+		if (distFromStart < 0) distFromStart = 0;
+		if (distFromStart > profileTotal) distFromStart = profileTotal;
+		return distFromStart;
+	}
+
+	private void announceRallyTurn(@NonNull CommandPlayer player,
+	                                @NonNull TurnSeverity severity, double dist) {
+		CommandBuilder builder = player.newCommandBuilder();
+		StreetName streetName = new StreetName();
 
 		String directionStr = severity.direction == TurnSeverityComputer.Direction.LEFT ? "left" : "right";
 
 		if (compoundTurns != null) {
-			CompoundTurn compound = findCompoundForIndex(severity.routeSegmentIndex);
+			CompoundTurn compound = findCompoundForIndex(severity.profileIndex);
 			if (compound != null && compound.secondaryTurn != null) {
 				String conn = compound.connector != null ? compound.connector : "into";
 				String dir2 = compound.secondaryTurn.direction == TurnSeverityComputer.Direction.LEFT ? "left" : "right";
@@ -202,12 +230,12 @@ public class RallyCopilotAnnouncer {
 	}
 
 	@Nullable
-	private CompoundTurn findCompoundForIndex(int segmentIndex) {
+	private CompoundTurn findCompoundForIndex(int profileIndex) {
 		if (compoundTurns == null) {
 			return null;
 		}
 		for (CompoundTurn ct : compoundTurns) {
-			if (ct.primaryTurn.routeSegmentIndex == segmentIndex) {
+			if (ct.primaryTurn.profileIndex == profileIndex) {
 				return ct;
 			}
 		}
@@ -217,10 +245,8 @@ public class RallyCopilotAnnouncer {
 	@NonNull
 	private TurnSeverityComputer createComputer() {
 		TurnSeverityComputer computer = new TurnSeverityComputer();
-		float defaultSpeed = app.getSettings().getApplicationMode().getDefaultSpeed();
-		computer.setSpeedProfile(defaultSpeed);
-		computer.setCompoundThresholdClose(plugin.RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE.get());
-		computer.setCompoundThresholdFar(plugin.RALLY_COPILOT_COMPOUND_THRESHOLD_FAR.get());
+		computer.setCompoundDistClose(plugin.RALLY_COPILOT_COMPOUND_THRESHOLD_CLOSE.get());
+		computer.setCompoundDistFar(plugin.RALLY_COPILOT_COMPOUND_THRESHOLD_FAR.get());
 		return computer;
 	}
 }

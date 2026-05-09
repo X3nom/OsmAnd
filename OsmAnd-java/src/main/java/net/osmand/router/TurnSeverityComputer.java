@@ -16,20 +16,31 @@ public class TurnSeverityComputer {
 		NONE, SQUARE, HAIRPIN, CREST, DIP
 	}
 
+	public enum Curvature {
+		NONE, TIGHTENS, OPENS
+	}
+
 	public static class TurnSeverity {
 		public final int severity;
 		public final Direction direction;
 		public final float netBearingChange;
 		public final SpecialLabel specialLabel;
-		public final int routeSegmentIndex;
+		public final Curvature curvature;
+		public final int profileIndex;
+		public final float distanceFromStart;
+		public final float apexDistanceFromStart;
 
 		public TurnSeverity(int severity, Direction direction, float netBearingChange,
-		                    SpecialLabel specialLabel, int routeSegmentIndex) {
+		                    SpecialLabel specialLabel, Curvature curvature, int profileIndex,
+		                    float distanceFromStart, float apexDistanceFromStart) {
 			this.severity = severity;
 			this.direction = direction;
 			this.netBearingChange = netBearingChange;
 			this.specialLabel = specialLabel;
-			this.routeSegmentIndex = routeSegmentIndex;
+			this.curvature = curvature;
+			this.profileIndex = profileIndex;
+			this.distanceFromStart = distanceFromStart;
+			this.apexDistanceFromStart = apexDistanceFromStart;
 		}
 
 		public String toRallyString() {
@@ -48,6 +59,11 @@ public class TurnSeverityComputer {
 			} else if (specialLabel == SpecialLabel.DIP) {
 				sb.append(" into dip");
 			}
+			if (curvature == Curvature.TIGHTENS) {
+				sb.append(" tightens");
+			} else if (curvature == Curvature.OPENS) {
+				sb.append(" opens");
+			}
 			return sb.toString();
 		}
 
@@ -57,7 +73,10 @@ public class TurnSeverityComputer {
 					+ ", direction=" + direction
 					+ ", netBearingChange=" + netBearingChange
 					+ ", specialLabel=" + specialLabel
-					+ ", routeSegmentIndex=" + routeSegmentIndex + "}";
+					+ ", curvature=" + curvature
+					+ ", profileIndex=" + profileIndex
+					+ ", distanceFromStart=" + distanceFromStart
+					+ ", apexDistanceFromStart=" + apexDistanceFromStart + "}";
 		}
 	}
 
@@ -80,96 +99,249 @@ public class TurnSeverityComputer {
 		}
 	}
 
-	private static final float[] SEVERITY_THRESHOLDS = {5, 15, 30, 60, 90, 120};
-	private static final int MIN_SEVERITY_ANGLE = 5;
+	public static class CurvaturePoint {
+		public final int segIndex;
+		public final int pointInSeg;
+		public final float distanceFromStart;
+		public final float bearing;
+		public final float rawBearingDelta;
+		public float smoothBearingDelta;
 
-	private float windowDistanceApproach = 80;
-	private float windowDistanceExit = 40;
-	private float compoundThresholdClose = 60;
-	private float compoundThresholdFar = 150;
+		public CurvaturePoint(int segIndex, int pointInSeg, float distanceFromStart,
+		                      float bearing, float rawBearingDelta) {
+			this.segIndex = segIndex;
+			this.pointInSeg = pointInSeg;
+			this.distanceFromStart = distanceFromStart;
+			this.bearing = bearing;
+			this.rawBearingDelta = rawBearingDelta;
+			this.smoothBearingDelta = rawBearingDelta;
+		}
+	}
+
+	private static final float[] SEVERITY_THRESHOLDS = {15, 35, 65, 100, 140, 180};
+	private static final float MIN_BEARING_DELTA = 10;
+	private static final float SPEED_NORM = 8.0f;
+	private static final float REFERENCE_SPEED = 13.9f;
+
+	private float compoundDistClose = 15f;
+	private float compoundDistFar = 60f;
+	private int smoothWindowSize = 5;
 
 	public TurnSeverityComputer() {
 	}
 
-	public TurnSeverityComputer setWindowDistanceApproach(float meters) {
-		this.windowDistanceApproach = meters;
+	public TurnSeverityComputer setCompoundDistClose(float meters) {
+		this.compoundDistClose = meters;
 		return this;
 	}
 
-	public TurnSeverityComputer setWindowDistanceExit(float meters) {
-		this.windowDistanceExit = meters;
+	public TurnSeverityComputer setCompoundDistFar(float meters) {
+		this.compoundDistFar = meters;
 		return this;
 	}
 
-	public TurnSeverityComputer setCompoundThresholdClose(float meters) {
-		this.compoundThresholdClose = meters;
+	public TurnSeverityComputer setSmoothWindowSize(int size) {
+		this.smoothWindowSize = size;
 		return this;
 	}
 
-	public TurnSeverityComputer setCompoundThresholdFar(float meters) {
-		this.compoundThresholdFar = meters;
-		return this;
-	}
-
-	public TurnSeverityComputer setSpeedProfile(float defaultSpeedMps) {
-		if (defaultSpeedMps > 20) {
-			windowDistanceApproach = 100;
-			windowDistanceExit = 50;
-		} else if (defaultSpeedMps > 10) {
-			windowDistanceApproach = 80;
-			windowDistanceExit = 40;
-		} else if (defaultSpeedMps > 3) {
-			windowDistanceApproach = 50;
-			windowDistanceExit = 25;
-		} else {
-			windowDistanceApproach = 30;
-			windowDistanceExit = 15;
-		}
-		return this;
-	}
-
-	public List<TurnSeverity> computeSeverityProfile(List<RouteSegmentResult> segments) {
-		List<TurnSeverity> result = new ArrayList<>();
+	public List<CurvaturePoint> computeCurvatureProfile(List<RouteSegmentResult> segments) {
+		List<CurvaturePoint> profile = new ArrayList<>();
 		if (segments == null || segments.isEmpty()) {
-			return result;
+			return profile;
 		}
-		for (int i = 1; i < segments.size(); i++) {
-			TurnType tt = segments.get(i).getTurnType();
-			if (tt == null || tt.getValue() == TurnType.C || tt.isRoundAbout()) {
-				continue;
+		float totalDist = 0;
+		float prevBearing = Float.NaN;
+		for (int segIdx = 0; segIdx < segments.size(); segIdx++) {
+			RouteSegmentResult seg = segments.get(segIdx);
+			RouteDataObject obj = seg.getObject();
+			boolean forward = seg.getStartPointIndex() < seg.getEndPointIndex();
+			int startIdx = forward ? seg.getStartPointIndex() : seg.getEndPointIndex();
+			int endIdx = forward ? seg.getEndPointIndex() : seg.getStartPointIndex();
+			int step = forward ? 1 : -1;
+			for (int pIdx = startIdx; forward ? pIdx <= endIdx : pIdx >= endIdx; pIdx += step) {
+				float dist = (pIdx == startIdx) ? 0 :
+						(float) MapUtils.squareRootDist31(
+								obj.getPoint31XTile(pIdx - step),
+								obj.getPoint31YTile(pIdx - step),
+								obj.getPoint31XTile(pIdx),
+								obj.getPoint31YTile(pIdx));
+				totalDist += dist;
+				double bearingRad = obj.directionRoute(pIdx, forward, 10);
+				float bearingDeg = (float) (bearingRad / Math.PI * 180);
+				float delta = 0;
+				if (!Float.isNaN(prevBearing)) {
+					delta = (float) Math.toDegrees(
+							MapUtils.alignAngleDifference(Math.toRadians(bearingDeg - prevBearing)));
+				}
+				profile.add(new CurvaturePoint(segIdx, pIdx, totalDist, bearingDeg, delta));
+				prevBearing = bearingDeg;
 			}
-			float approachBearing = computeApproachBearing(segments, i);
-			float exitBearing = computeExitBearing(segments, i);
-			float netBearingChange = (float) Math.toDegrees(
-					MapUtils.alignAngleDifference(Math.toRadians(exitBearing - approachBearing)));
-			if (Math.abs(netBearingChange) < MIN_SEVERITY_ANGLE) {
-				continue;
+		}
+
+		smoothProfile(profile, smoothWindowSize);
+
+		return profile;
+	}
+
+	private void smoothProfile(List<CurvaturePoint> profile, int windowSize) {
+		if (windowSize <= 1 || profile.size() < windowSize) {
+			for (CurvaturePoint cp : profile) {
+				cp.smoothBearingDelta = cp.rawBearingDelta;
 			}
-			float cumulativeBearingChange = computeCumulativeBearingChange(segments, i);
-			float effectiveChange = Math.max(Math.abs(netBearingChange),
-					Math.abs(cumulativeBearingChange));
-			int severity = classifySeverity(effectiveChange);
-			Direction direction;
-			if (netBearingChange > MIN_SEVERITY_ANGLE) {
-				direction = Direction.LEFT;
-			} else if (netBearingChange < -MIN_SEVERITY_ANGLE) {
-				direction = Direction.RIGHT;
+			return;
+		}
+		int half = windowSize / 2;
+		float[] smoothed = new float[profile.size()];
+		for (int i = 0; i < profile.size(); i++) {
+			int start = Math.max(0, i - half);
+			int end = Math.min(profile.size() - 1, i + half);
+			float sum = 0;
+			int count = 0;
+			for (int j = start; j <= end; j++) {
+				sum += profile.get(j).rawBearingDelta;
+				count++;
+			}
+			smoothed[i] = sum / count;
+		}
+		for (int i = 0; i < profile.size(); i++) {
+			profile.get(i).smoothBearingDelta = smoothed[i];
+		}
+	}
+
+	public List<TurnSeverity> detectTurns(List<CurvaturePoint> profile) {
+		return detectTurns(profile, REFERENCE_SPEED);
+	}
+
+	public List<TurnSeverity> detectTurns(List<CurvaturePoint> profile, float currentSpeed) {
+		List<TurnSeverity> result = new ArrayList<>();
+		if (profile == null || profile.size() < 2) return result;
+
+		float minBearingDelta = Math.max(MIN_BEARING_DELTA, severityThreshold(1, currentSpeed));
+		float maxTurnDistance = Math.max(80f, currentSpeed * 6f);
+
+		boolean inTurn = false;
+		float turnStartDist = 0;
+		float cumBearing = 0;
+		float maxAbsBearingRate = 0;
+		float entryBearingRate = 0;
+		float recentBearingRate = 0;
+		int turnStartIdx = 0;
+		int apexIdx = 0;
+		float maxCumAbsBearing = 0;
+
+		for (int i = 1; i < profile.size(); i++) {
+			CurvaturePoint cp = profile.get(i);
+			float delta = cp.smoothBearingDelta;
+			float absDelta = Math.abs(delta);
+
+			if (!inTurn) {
+				if (absDelta >= minBearingDelta) {
+					inTurn = true;
+					turnStartDist = cp.distanceFromStart;
+					cumBearing = delta;
+					maxAbsBearingRate = absDelta;
+					entryBearingRate = absDelta;
+					recentBearingRate = absDelta;
+					turnStartIdx = i;
+					apexIdx = i;
+					maxCumAbsBearing = Math.abs(cumBearing);
+				}
 			} else {
-				direction = Direction.STRAIGHT;
+				float distFromTurnStart = cp.distanceFromStart - turnStartDist;
+				boolean signFlip = Math.signum(delta) != Math.signum(cumBearing) && absDelta > minBearingDelta * 0.3f;
+				boolean belowThreshold = absDelta < minBearingDelta * 0.5f;
+				boolean tooLong = distFromTurnStart > maxTurnDistance;
+
+				if (signFlip || belowThreshold || tooLong) {
+					emitTurn(result, cumBearing, entryBearingRate, recentBearingRate,
+							cp.distanceFromStart - turnStartDist, currentSpeed, turnStartIdx,
+							turnStartDist, apexIdx, profile);
+
+					inTurn = false;
+					cumBearing = 0;
+					maxAbsBearingRate = 0;
+
+					if (absDelta >= minBearingDelta) {
+						inTurn = true;
+						turnStartDist = cp.distanceFromStart;
+						cumBearing = delta;
+						maxAbsBearingRate = absDelta;
+						entryBearingRate = absDelta;
+						recentBearingRate = absDelta;
+						turnStartIdx = i;
+						apexIdx = i;
+						maxCumAbsBearing = Math.abs(cumBearing);
+					}
+				} else {
+					cumBearing += delta;
+					if (absDelta > maxAbsBearingRate) {
+						maxAbsBearingRate = absDelta;
+					}
+					recentBearingRate = absDelta;
+					float cumAbs = Math.abs(cumBearing);
+					if (cumAbs > maxCumAbsBearing) {
+						maxCumAbsBearing = cumAbs;
+						apexIdx = i;
+					}
+				}
 			}
-			SpecialLabel specialLabel = classifySpecial(netBearingChange);
-			SpecialLabel elevationLabel = detectElevationHazard(segments, i);
-			if (elevationLabel != SpecialLabel.NONE) {
-				specialLabel = elevationLabel;
-			}
-			result.add(new TurnSeverity(severity, direction, netBearingChange,
-					specialLabel, i));
 		}
+
+		if (inTurn) {
+			float netChange = cumBearing;
+			float exitRate = recentBearingRate;
+			float entryRate = entryBearingRate;
+			Curvature curvature = Curvature.NONE;
+			if (entryRate > 0 && exitRate > 0) {
+				float rateRatio = exitRate / entryRate;
+				if (rateRatio > 1.3f) curvature = Curvature.TIGHTENS;
+				else if (rateRatio < 0.7f) curvature = Curvature.OPENS;
+			}
+			Direction dir = netChange > 0 ? Direction.LEFT : Direction.RIGHT;
+			float effectiveChange = Math.abs(netChange);
+			int severity = classifySeverityRuntime(effectiveChange, currentSpeed);
+			SpecialLabel special = classifySpecial(netChange);
+			if (severity > 0) {
+				CurvaturePoint startCp = profile.get(turnStartIdx);
+				CurvaturePoint apexCp = profile.get(apexIdx);
+				result.add(new TurnSeverity(severity, dir, netChange, special, curvature,
+						turnStartIdx, startCp.distanceFromStart, apexCp.distanceFromStart));
+			}
+		}
+
 		return result;
 	}
 
-	public List<CompoundTurn> buildCompoundTurns(List<TurnSeverity> severities,
-	                                              List<RouteSegmentResult> segments) {
+	private void emitTurn(List<TurnSeverity> result, float cumBearing, float entryBearingRate,
+	                      float recentBearingRate, float distTraversed, float currentSpeed,
+	                      int turnStartIdx, float turnStartDist, int apexIdx,
+	                      List<CurvaturePoint> profile) {
+		float netChange = cumBearing;
+		Curvature curvature = Curvature.NONE;
+		if (distTraversed > 5 && entryBearingRate > 0 && recentBearingRate > 0) {
+			float rateRatio = recentBearingRate / entryBearingRate;
+			if (rateRatio > 1.3f) {
+				curvature = Curvature.TIGHTENS;
+			} else if (rateRatio < 0.7f) {
+				curvature = Curvature.OPENS;
+			}
+		}
+
+		Direction dir = netChange > 0 ? Direction.LEFT : Direction.RIGHT;
+		float effectiveChange = Math.abs(netChange);
+		int severity = classifySeverityRuntime(effectiveChange, currentSpeed);
+		SpecialLabel special = classifySpecial(netChange);
+
+		if (severity > 0) {
+			CurvaturePoint startCp = profile.get(turnStartIdx);
+			CurvaturePoint apexCp = profile.get(apexIdx);
+			result.add(new TurnSeverity(severity, dir, netChange, special, curvature,
+					turnStartIdx, startCp.distanceFromStart, apexCp.distanceFromStart));
+		}
+	}
+
+	public List<CompoundTurn> buildCompoundTurns(List<TurnSeverity> severities) {
 		List<CompoundTurn> result = new ArrayList<>();
 		if (severities == null || severities.isEmpty()) {
 			return result;
@@ -178,93 +350,51 @@ public class TurnSeverityComputer {
 		while (i < severities.size()) {
 			TurnSeverity primary = severities.get(i);
 			if (primary.direction == Direction.STRAIGHT) {
+				result.add(new CompoundTurn(primary, null, null));
 				i++;
 				continue;
 			}
-			TurnSeverity secondary = null;
-			String connector = null;
 			if (i + 1 < severities.size()) {
 				TurnSeverity next = severities.get(i + 1);
 				if (next.direction != Direction.STRAIGHT) {
-					float distToNext = computeDistanceBetweenTurns(segments, primary.routeSegmentIndex,
-							next.routeSegmentIndex);
-					if (distToNext <= compoundThresholdClose) {
-						connector = "into";
-						secondary = next;
-					} else if (distToNext <= compoundThresholdFar) {
-						connector = "and";
-						secondary = next;
+					float distBetween = next.apexDistanceFromStart - primary.apexDistanceFromStart;
+					if (distBetween <= compoundDistClose && distBetween > 0) {
+						result.add(new CompoundTurn(primary, next, "into"));
+						i += 2;
+						continue;
+					} else if (distBetween <= compoundDistFar) {
+						result.add(new CompoundTurn(primary, next, "and"));
+						i += 2;
+						continue;
 					}
 				}
 			}
-			result.add(new CompoundTurn(primary, secondary, connector));
-			if (secondary != null) {
-				i += 2;
-			} else {
-				i++;
-			}
+			result.add(new CompoundTurn(primary, null, null));
+			i++;
 		}
 		return result;
 	}
 
-	float computeApproachBearing(List<RouteSegmentResult> segments, int turnIndex) {
-		RouteSegmentResult prev = segments.get(turnIndex - 1);
-		RouteSegmentResult current = segments.get(turnIndex);
-		float dist = Math.min(prev.getDistance(), windowDistanceApproach);
-		return prev.getBearingEnd(prev.getEndPointIndex(), dist);
+	private float speedFactor(float speed) {
+		return Math.min(1.0f, SPEED_NORM / Math.max(speed, 1.4f));
 	}
 
-	float computeExitBearing(List<RouteSegmentResult> segments, int turnIndex) {
-		RouteSegmentResult current = segments.get(turnIndex);
-		float dist = Math.min(current.getDistance(), windowDistanceExit);
-		return current.getBearingBegin(current.getStartPointIndex(), dist);
+	private float severityThreshold(int severity, float speed) {
+		float sf = speedFactor(speed);
+		if (severity < 1 || severity > SEVERITY_THRESHOLDS.length) {
+			return SEVERITY_THRESHOLDS[0] * sf;
+		}
+		return SEVERITY_THRESHOLDS[severity - 1] * sf;
 	}
 
-	float computeCumulativeBearingChange(List<RouteSegmentResult> segments, int turnIndex) {
-		RouteSegmentResult prev = segments.get(turnIndex - 1);
-		RouteSegmentResult current = segments.get(turnIndex);
-		RouteDataObject prevObj = prev.getObject();
-		RouteDataObject currentObj = current.getObject();
-		boolean prevPlus = prev.getStartPointIndex() < prev.getEndPointIndex();
-		boolean currentPlus = current.getStartPointIndex() < current.getEndPointIndex();
-		float totalBearingChange = 0;
-		float windowSize = windowDistanceApproach;
-		float approachBearing = computeApproachBearing(segments, turnIndex);
-		float prevBearing = approachBearing;
-		float distCovered = 0;
-		int prevIdx = prev.getEndPointIndex();
-		int step = prevPlus ? -1 : 1;
-		int limit = prevPlus ? prev.getStartPointIndex() : prev.getStartPointIndex();
-		for (int p = prevIdx; distCovered < windowSize; p += step) {
-			if (prevPlus ? p < limit : p > limit) break;
-			if (p < 0 || p >= prevObj.getPointsLength() - 1) break;
-			double bearing = prevObj.directionRoute(p, prevPlus, 5);
-			bearing = (float) (bearing / Math.PI * 180);
-			if (prevBearing != approachBearing) {
-				float diff = (float) MapUtils.alignAngleDifference(
-						Math.toRadians(bearing - prevBearing));
-				totalBearingChange += diff;
-			}
-			prevBearing = (float) bearing;
-			int nextP = p + step;
-			if (nextP >= 0 && nextP < prevObj.getPointsLength()) {
-				distCovered += MapUtils.squareRootDist31(
-						prevObj.getPoint31XTile(p), prevObj.getPoint31YTile(p),
-						prevObj.getPoint31XTile(nextP), prevObj.getPoint31YTile(nextP));
-			} else {
-				break;
+	private int classifySeverityRuntime(float angleDegrees, float speed) {
+		float sf = speedFactor(speed);
+		for (int i = 0; i < SEVERITY_THRESHOLDS.length; i++) {
+			if (angleDegrees < SEVERITY_THRESHOLDS[i] * sf) {
+				return i + 1;
 			}
 		}
-		return (float) Math.toDegrees(totalBearingChange);
-	}
-
-	float computeDistanceBetweenTurns(List<RouteSegmentResult> segments,
-	                                    int fromIndex, int toIndex) {
-		float dist = 0;
-		for (int i = fromIndex; i < toIndex && i < segments.size(); i++) {
-			dist += segments.get(i).getDistance();
-		}
-		return dist;
+		return SEVERITY_THRESHOLDS.length;
 	}
 
 	static int classifySeverity(float angleDegrees) {
@@ -278,7 +408,7 @@ public class TurnSeverityComputer {
 
 	static SpecialLabel classifySpecial(float netBearingChange) {
 		float absChange = Math.abs(netBearingChange);
-		if (absChange >= 80 && absChange <= 100) {
+		if (absChange >= 75 && absChange <= 105) {
 			return SpecialLabel.SQUARE;
 		}
 		if (absChange >= 150) {
@@ -299,23 +429,14 @@ public class TurnSeverityComputer {
 			return SpecialLabel.NONE;
 		}
 		float prevElev = prevHeights[prevHeights.length - 1];
-		float prevDist = prevHeights.length >= 2 ? prevHeights[prevHeights.length - 2] : 0;
 		float approachDist = 0;
-		float approachStartElev = Float.MIN_VALUE;
 		float maxHeight = Float.MIN_VALUE;
 		boolean rising = false;
 		for (int i = prevHeights.length - 1; i >= 2; i -= 2) {
 			float dist = prevHeights[i - 2];
 			float h = prevHeights[i - 1];
-			if (approachStartElev == Float.MIN_VALUE) {
-				approachStartElev = h;
-			}
-			if (h > maxHeight) {
-				maxHeight = h;
-			}
-			if (prevElev > h && !rising) {
-				rising = true;
-			}
+			if (h > maxHeight) maxHeight = h;
+			if (prevElev > h && !rising) rising = true;
 			approachDist += dist;
 			if (approachDist > 150) break;
 		}

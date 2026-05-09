@@ -20,6 +20,7 @@ import net.osmand.binary.RouteDataObject;
 import net.osmand.data.PointDescription;
 import net.osmand.plus.OsmandApplication;
 import net.osmand.plus.helpers.LocationPointWrapper;
+import net.osmand.plus.plugins.PluginsHelper;
 import net.osmand.plus.routing.data.AnnounceTimeDistances;
 import net.osmand.plus.routing.data.StreetName;
 import net.osmand.plus.settings.backend.ApplicationMode;
@@ -463,62 +464,71 @@ public class VoiceRouter {
 
 		NextDirectionInfo nextNextInfo = router.getNextRouteDirectionInfoAfter(nextInfo, new NextDirectionInfo(), true);  //I think "true" is correct here, not "!repeat"
 		// Note: getNextRouteDirectionInfoAfter(nextInfo, x, y).distanceTo is distance from nextInfo, not from current position!
+		boolean suppressTurns = PluginsHelper.shouldSuppressDefaultTurnAnnouncements();
 		// STATUS_TURN = "Turn (now)"
 		if ((repeat || statusNotPassed(STATUS_TURN)) && atd.isTurnStateActive(speed, dist, STATE_TURN_NOW)) {
-			if (nextNextInfo != null && !atd.isTurnStateNotPassed(0, nextNextInfo.distanceTo, STATE_TURN_IN)) {
-				playMakeTurn(currentSegment, next, nextNextInfo);
-			} else {
-				playMakeTurn(currentSegment, next, null);
-			}
-			if (!next.getTurnType().goAhead() && isTargetPoint(nextNextInfo) && nextNextInfo != null) {
-				// !goAhead() avoids isolated "and arrive.." prompt, as goAhead() is not pronounced
-				if (!atd.isTurnStateNotPassed(0, nextNextInfo.distanceTo, STATE_TURN_IN)) {
-					// Issue #2865: Ensure a distance associated with the destination arrival is always announced, either here, or in subsequent "Turn in" prompt
-					// Distance fon non-straights already announced in "Turn (now)"'s nextnext  code above
-					if ((nextNextInfo != null) && (nextNextInfo.directionInfo != null) && nextNextInfo.directionInfo.getTurnType().goAhead()) {
+			if (!suppressTurns) {
+				if (nextNextInfo != null && !atd.isTurnStateNotPassed(0, nextNextInfo.distanceTo, STATE_TURN_IN)) {
+					playMakeTurn(currentSegment, next, nextNextInfo);
+				} else {
+					playMakeTurn(currentSegment, next, null);
+				}
+				if (!next.getTurnType().goAhead() && isTargetPoint(nextNextInfo) && nextNextInfo != null) {
+					// !goAhead() avoids isolated "and arrive.." prompt, as goAhead() is not pronounced
+					if (!atd.isTurnStateNotPassed(0, nextNextInfo.distanceTo, STATE_TURN_IN)) {
+						// Issue #2865: Ensure a distance associated with the destination arrival is always announced, either here, or in subsequent "Turn in" prompt
+						// Distance fon non-straights already announced in "Turn (now)"'s nextnext  code above
+						if ((nextNextInfo != null) && (nextNextInfo.directionInfo != null) && nextNextInfo.directionInfo.getTurnType().goAhead()) {
+							playThen();
+							playGoAhead(nextNextInfo.distanceTo, next, new StreetName());
+						}
+						playAndArriveAtDestination(nextNextInfo);
+					} else if (!atd.isTurnStateNotPassed(0, nextNextInfo.distanceTo / 1.2f, STATE_TURN_IN)) {
+						// 1.2 is safety margin should the subsequent "Turn in" prompt not fit in amy more
 						playThen();
 						playGoAhead(nextNextInfo.distanceTo, next, new StreetName());
+						playAndArriveAtDestination(nextNextInfo);
 					}
-					playAndArriveAtDestination(nextNextInfo);
-				} else if (!atd.isTurnStateNotPassed(0, nextNextInfo.distanceTo / 1.2f, STATE_TURN_IN)) {
-					// 1.2 is safety margin should the subsequent "Turn in" prompt not fit in amy more
-					playThen();
-					playGoAhead(nextNextInfo.distanceTo, next, new StreetName());
-					playAndArriveAtDestination(nextNextInfo);
 				}
 			}
 			nextStatusAfter(STATUS_TURN);
 
 		// STATUS_TURN_IN = "Turn in ..."
 		} else if ((repeat || statusNotPassed(STATUS_TURN_IN)) && atd.isTurnStateActive(speed, dist, STATE_TURN_IN)) {
-			if (repeat || atd.isTurnStateNotPassed(0, dist, STATE_TURN_IN)) {
-				if (nextNextInfo != null && (atd.isTurnStateActive(speed, nextNextInfo.distanceTo, STATE_TURN_NOW)
-						|| !atd.isTurnStateNotPassed(speed, nextNextInfo.distanceTo, STATE_TURN_IN))) {
-					playMakeTurnIn(currentSegment, next, atd.calcDistanceWithoutDelay(speed, dist), nextNextInfo.directionInfo);
-				} else {
-					playMakeTurnIn(currentSegment, next, atd.calcDistanceWithoutDelay(speed, dist), null);
+			if (!suppressTurns) {
+				if (repeat || atd.isTurnStateNotPassed(0, dist, STATE_TURN_IN)) {
+					if (nextNextInfo != null && (atd.isTurnStateActive(speed, nextNextInfo.distanceTo, STATE_TURN_NOW)
+							|| !atd.isTurnStateNotPassed(speed, nextNextInfo.distanceTo, STATE_TURN_IN))) {
+						playMakeTurnIn(currentSegment, next, atd.calcDistanceWithoutDelay(speed, dist), nextNextInfo.directionInfo);
+					} else {
+						playMakeTurnIn(currentSegment, next, atd.calcDistanceWithoutDelay(speed, dist), null);
+					}
+					playGoAndArriveAtDestination(repeat, nextInfo, currentSegment);
 				}
-				playGoAndArriveAtDestination(repeat, nextInfo, currentSegment);
 			}
 			nextStatusAfter(STATUS_TURN_IN);
 
 		// STATUS_PREPARE = "Turn after ..."
 		} else if ((repeat || statusNotPassed(STATUS_PREPARE)) && atd.isTurnStateActive(0, dist, STATE_PREPARE_TURN)) {
-			if (repeat || atd.isTurnStateNotPassed(0, dist, STATE_PREPARE_TURN)) {
-				if (!repeat && (next.getTurnType().keepLeft() || next.getTurnType().keepRight())) {
-					// Do not play prepare for keep left/right
-				} else {
-					playPrepareTurn(currentSegment, next, atd.calcDistanceWithoutDelay(speed, dist));
-					playGoAndArriveAtDestination(repeat, nextInfo, currentSegment);
+			if (!suppressTurns) {
+				if (repeat || atd.isTurnStateNotPassed(0, dist, STATE_PREPARE_TURN)) {
+					if (!repeat && (next.getTurnType().keepLeft() || next.getTurnType().keepRight())) {
+						// Do not play prepare for keep left/right
+					} else {
+						playPrepareTurn(currentSegment, next, atd.calcDistanceWithoutDelay(speed, dist));
+						playGoAndArriveAtDestination(repeat, nextInfo, currentSegment);
+					}
 				}
 			}
 			nextStatusAfter(STATUS_PREPARE);
 
 		// STATUS_LONG_PREPARE =  also "Turn after ...", we skip this now, users said this is obsolete
 		} else if ((repeat || statusNotPassed(STATUS_LONG_PREPARE)) && atd.isTurnStateActive(0, dist, STATE_LONG_PREPARE_TURN)) {
-			if (repeat || atd.isTurnStateNotPassed(0, dist, STATE_LONG_PREPARE_TURN)) {
-				playPrepareTurn(currentSegment, next, dist);
-				playGoAndArriveAtDestination(repeat, nextInfo, currentSegment);
+			if (!suppressTurns) {
+				if (repeat || atd.isTurnStateNotPassed(0, dist, STATE_LONG_PREPARE_TURN)) {
+					playPrepareTurn(currentSegment, next, dist);
+					playGoAndArriveAtDestination(repeat, nextInfo, currentSegment);
+				}
 			}
 			nextStatusAfter(STATUS_LONG_PREPARE);
 

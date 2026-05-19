@@ -20,7 +20,9 @@ import net.osmand.router.TurnSeverityComputer.TurnSeverity;
 
 import org.apache.commons.logging.Log;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public class RallyCopilotAnnouncer {
 
@@ -39,7 +41,7 @@ public class RallyCopilotAnnouncer {
 	private List<RouteSegmentResult> cachedSegments;
 	private float totalRouteDistance;
 	private float cachedRouteLen = -1;
-	private float lastAnnouncedApexDist = -1;
+	private final Set<Integer> announcedProfileIndices = new HashSet<>();
 
 	public RallyCopilotAnnouncer(@NonNull OsmandApplication app, @NonNull RallyCopilotPlugin plugin) {
 		this.app = app;
@@ -53,7 +55,7 @@ public class RallyCopilotAnnouncer {
 		cachedSegments = null;
 		totalRouteDistance = 0;
 		cachedRouteLen = -1;
-		lastAnnouncedApexDist = -1;
+		announcedProfileIndices.clear();
 		RoutingHelper router = app.getRoutingHelper();
 		if (!router.isRouteCalculated()) {
 			LOG.info("RallyCopilot: onRouteCalculated but route not calculated");
@@ -83,7 +85,7 @@ public class RallyCopilotAnnouncer {
 				+ " points, " + severityProfile.size() + " turns detected, total distance="
 				+ String.format("%.0f", totalRouteDistance));
 		for (TurnSeverity ts : severityProfile) {
-			LOG.info("  " + ts.toRallyString() + " @ " + String.format("%.0f", ts.apexDistanceFromStart)
+			LOG.info("  " + ts.toRallyString() + " @ apex=" + String.format("%.0f", ts.apexDistanceFromStart)
 					+ "m (start " + String.format("%.0f", ts.distanceFromStart) + "m)"
 					+ " bearing=" + String.format("%.1f", ts.netBearingChange));
 		}
@@ -117,6 +119,7 @@ public class RallyCopilotAnnouncer {
 		}
 
 		float lookaheadDist = Math.max(MIN_LOOKAHEAD_DIST, currentSpeed * LOOKAHEAD_TIME);
+		float behindTolerance = Math.max(POSITIONING_TOLERANCE, currentSpeed * 2.0f);
 
 		TurnSeverity nextTurn = null;
 		float distToApex = 0;
@@ -126,13 +129,13 @@ public class RallyCopilotAnnouncer {
 			if (distToApexCandidate > lookaheadDist) {
 				break;
 			}
-			if (distToApexCandidate < -20) {
+			if (distToApexCandidate < -behindTolerance) {
 				continue;
 			}
 			if (ts.direction == TurnSeverityComputer.Direction.STRAIGHT) {
 				continue;
 			}
-			if (ts.apexDistanceFromStart <= lastAnnouncedApexDist) {
+			if (announcedProfileIndices.contains(ts.profileIndex)) {
 				continue;
 			}
 			nextTurn = ts;
@@ -155,14 +158,14 @@ public class RallyCopilotAnnouncer {
 				+ " shouldAnnounce=" + shouldAnnounce);
 
 		if (shouldAnnounce) {
-			announceRallyTurn(player, nextTurn, distToApex);
-			lastAnnouncedApexDist = nextTurn.apexDistanceFromStart;
+			announcedProfileIndices.add(nextTurn.profileIndex);
 			if (compoundTurns != null) {
 				CompoundTurn compound = findCompoundForIndex(nextTurn.profileIndex);
 				if (compound != null && compound.secondaryTurn != null) {
-					lastAnnouncedApexDist = compound.secondaryTurn.apexDistanceFromStart;
+					announcedProfileIndices.add(compound.secondaryTurn.profileIndex);
 				}
 			}
+			announceRallyTurn(player, nextTurn, distToApex);
 		}
 	}
 

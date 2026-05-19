@@ -201,9 +201,9 @@ The announcer is **fully independent** from OsmAnd's turn-by-turn directions. It
 - Checks preconditions: route is calculated, following mode, player exists, turn list available
 - Computes distance from route start using `RouteCalculationResult.getDistanceFromStart()` scaled to curvature profile coordinates
 - Walks the severity profile to find the **next turn ahead** within the **lookahead window** (max 50m or 8s×speed)
-- Skips turns whose apex has already been passed (>20m behind) or already announced (tracked by `lastAnnouncedApexDist`)
+- Skips turns that have already been announced (tracked by `Set<Integer> announcedProfileIndices`) — this prevents compound turn secondaries from being re-announced separately
+- Skips turns whose apex is more than `2s×speed` behind current position (prevents stale announcements when position lags)
 - Announces when `distToApex <= max(12m, currentSpeed × 1.5s)` — rally-specific timing with ~1.5 seconds of lead at speed, minimum 12m tolerance for positioning error
-- For compound turns, advances `lastAnnouncedApexDist` to the secondary turn's apex to skip it
 
 #### Lookahead Window
 
@@ -392,7 +392,8 @@ RallyCopilotAnnouncer.updateLocation(location)
 - **First turn at very low speed may not announce**: When approaching the first turn at walking speed, the `STATE_TURN_NOW` threshold may be too small. The standard VoiceRouter has similar behavior. May need a dedicated "first turn" announcement or lower threshold.
 - **Distance computation approximation**: `computeDistanceFromStart()` scales route distance to curvature profile distance using a ratio. Minor discrepancies between route location distances and segment distances could cause the announcer to announce turns slightly early or late.
 - **Severity scale may need calibration**: The thresholds `{15, 35, 65, 100, 140, 180}` at reference speed are best guesses. "Road shifts" (slight lateral offsets where the road realigns) may register as severity 3-4 left-right pairs instead of being ignored. May need a minimum curve length or more aggressive smoothing for very short bearing changes.
-- **Compound turn "into" still relatively rare**: Even at 15m threshold, most S-curves have more than 15m between apexes. This may be fine — in rally, "into" should be reserved for truly tight chicanes.
+- **Simulator lag**: The OsmAnd trip simulator decelerates into turns and can lag on position updates, causing announcements to fire late or at reduced speed. This affects `getDistanceFromStart()` and `currentSpeed`. Real-world use should be more accurate.
+- **Compound turn "into" relatively rare**: Even at 15m threshold, most S-curves have more than 15m between apexes. This may be fine — in rally, "into" should be reserved for truly tight chicanes.
 
 ---
 
